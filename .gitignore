@@ -2,3 +2,5 @@ __pycache__/
 .pytest_cache/
 *.pyc
 *_loop.png
+.DS_Store
+.venv/

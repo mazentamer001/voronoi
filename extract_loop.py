@@ -96,9 +96,11 @@ def _chain_cost(G: nx.Graph, chain: list[int]) -> tuple[float, float, float, flo
     total_len = float(sum(lengths))
     max_e = max(lengths) if lengths else 0.0
 
-    # Measure sharpest interior turn along the chain (cos < -0.15 => turn > 98 deg).
+    # Measure sharpest interior turn along the chain (cos < -0.15 => turn > 98 deg)
+    # and count ~70+ deg turns (cos < 0.34) to catch rectangular staircase detours.
     min_cos = 1.0
     turn_pen = 0.0
+    n_sharp_70 = 0
     if n_edges >= 2:
         pts = np.array([_node_pos(G, u) for u in chain], dtype=np.float64)
         for k in range(1, n_edges):
@@ -109,14 +111,42 @@ def _chain_cost(G: nx.Graph, chain: list[int]) -> tuple[float, float, float, flo
                 c = float(np.clip((v1 @ v2) / (n1 * n2), -1.0, 1.0))
                 if c < min_cos:
                     min_cos = c
-                if c < 0.2:
-                    turn_pen += (0.2 - c) * 5.0
+                if c < 0.34:
+                    n_sharp_70 += 1
+                    turn_pen += (0.34 - c) * 9.0
+                if c < 0.0:
+                    turn_pen += (-c) * 12.0
 
     has_jump = 1.0 if max_e > 10.0 else 0.0
-    is_v_spike = 1.0 if (n_edges <= 6 and (min_cos < -0.15 or max_e > 7.5)) else 0.0
+    is_v_spike = 1.0 if (
+        (n_edges <= 6 and (min_cos < -0.15 or max_e > 7.5))
+        or (n_edges <= 8 and n_sharp_70 >= 2)
+    ) else 0.0
     is_real_lobe = n_edges >= 10 and max_e <= 6.5
     smooth_cost = total_len + turn_pen + 0.15 * sc_len
     return (has_jump, is_v_spike, -1.0 if is_real_lobe else 0.0, -total_len if is_real_lobe else smooth_cost)
+
+
+def _local_sharpness(G: nx.Graph, nodes: set[int]) -> float:
+    """Measure turn sharpness penalty at degree-2 vertices within ``nodes``."""
+    pen = 0.0
+    for u in nodes:
+        if u not in G or G.degree(u) != 2:
+            continue
+        a, b = list(G.neighbors(u))
+        pu = _node_pos(G, u)
+        v1 = pu - _node_pos(G, a)
+        v2 = _node_pos(G, b) - pu
+        n1, n2 = float(np.linalg.norm(v1)), float(np.linalg.norm(v2))
+        if n1 > 1e-9 and n2 > 1e-9:
+            c = float(np.clip((v1 @ v2) / (n1 * n2), -1.0, 1.0))
+            if c < 0.45:
+                pen += (0.45 - c) ** 2 * 12.0
+            if c < 0.25:
+                pen += (0.25 - c) * 15.0
+            if c < -0.1:
+                pen += (-0.1 - c) * 25.0 + 10.0
+    return pen
 
 
 def _collapse_bubbles(G: nx.Graph) -> nx.Graph:
@@ -127,9 +157,11 @@ def _collapse_bubbles(G: nx.Graph) -> nx.Graph:
         if sub.number_of_nodes() == 0:
             return sub
 
-        # 0. Peel tiny (< 22 m) 3-junction ghost triangles when the main 2-core stays intact.
+        # 0. Peel tiny (< 22 m) ghost triangles / ladder cells by removing the edge
+        #    that leaves the smoothest local 2-core (preserving the straight centerline).
         if sub.number_of_nodes() >= 30:
             cut_tri = False
+            small_cycs = []
             for cyc in nx.cycle_basis(sub):
                 if len(cyc) > 12:
                     continue
@@ -137,34 +169,36 @@ def _collapse_bubbles(G: nx.Graph) -> nx.Graph:
                     _edge_length(sub[cyc[k]][cyc[(k + 1) % len(cyc)]]) for k in range(len(cyc))
                 )
                 if perim < 22.0:
-                    cand_e = sorted(
-                        (
-                            (
-                                _edge_length(sub[cyc[k]][cyc[(k + 1) % len(cyc)]]),
-                                1 if sub[cyc[k]][cyc[(k + 1) % len(cyc)]].get("same_color", False) else 0,
-                                cyc[k],
-                                cyc[(k + 1) % len(cyc)],
-                            )
-                            for k in range(len(cyc))
-                        ),
-                        reverse=True,
-                    )
-                    cur_bc = max((len(b) for b in nx.biconnected_components(sub)), default=0)
-                    for _, _, ua, va in cand_e:
+                    small_cycs.append((perim, cyc))
+            if small_cycs:
+                small_cycs.sort(key=lambda item: item[0])
+                cur_bc = max((len(b) for b in nx.biconnected_components(sub)), default=0)
+                for _, cyc in small_cycs:
+                    region = set(cyc)
+                    for u in cyc:
+                        region.update(sub.neighbors(u))
+                    best_choice = None
+                    for k in range(len(cyc)):
+                        ua, va = cyc[k], cyc[(k + 1) % len(cyc)]
                         trial = sub.copy()
                         trial.remove_edge(ua, va)
                         tc = nx.k_core(trial, k=2)
-                        new_bc = max((len(b) for b in nx.biconnected_components(tc)), default=0)
                         if (
                             tc.number_of_nodes() >= sub.number_of_nodes() - len(cyc)
                             and nx.is_connected(tc)
-                            and new_bc >= cur_bc - len(cyc)
                         ):
-                            sub = tc.copy()
-                            cut_tri = True
-                            break
-                if cut_tri:
-                    break
+                            new_bc = max((len(b) for b in nx.biconnected_components(tc)), default=0)
+                            if new_bc >= cur_bc - len(cyc):
+                                sharp = _local_sharpness(tc, region)
+                                is_sc = 1 if sub[ua][va].get("same_color", False) else 0
+                                elen = _edge_length(sub[ua][va])
+                                score = (round(sharp, 3), -is_sc, -elen)
+                                if best_choice is None or score < best_choice[0]:
+                                    best_choice = (score, tc)
+                    if best_choice is not None:
+                        sub = best_choice[1].copy()
+                        cut_tri = True
+                        break
             if cut_tri:
                 continue
 
@@ -309,9 +343,9 @@ def _walk_simple_cycle(
             if n1 > 1e-9 and n2 > 1e-9:
                 cos_t = float(np.clip((v1 @ v2) / (n1 * n2), -1.0, 1.0))
                 if cos_t < -0.1:  # strongly penalize sharp >95 deg outward V-spikes
-                    sharp_pen += (-0.1 - cos_t) * 14.0 + 4.0
-                elif cos_t < 0.2:
-                    sharp_pen += (0.2 - cos_t) * 4.0
+                    sharp_pen += (-0.1 - cos_t) * 16.0 + 5.0
+                elif cos_t < 0.34:  # penalize ~70-95 deg staircase/box detours
+                    sharp_pen += (0.34 - cos_t) * 8.0
         return total_len - sharp_pen - 0.15 * sc_len
 
     best_cycle = None
@@ -501,6 +535,77 @@ def _stitch_open_endpoints(G: nx.Graph, max_bridge_gap: float) -> nx.Graph:
                 cands.append((dist, u, v))
     cands.sort(key=lambda item: item[0])
 
+    def _outward_corridor_tangent(end_node: int) -> np.ndarray | None:
+        """Walk up to 4 hops (~6-8 m) back from a degree-1 endpoint for a smooth heading."""
+        p_end = _node_pos(H, end_node)
+        cur, prev = end_node, None
+        acc = 0.0
+        p_back = p_end
+        for _ in range(5):
+            nbrs = [w for w in H.neighbors(cur) if w != prev]
+            if not nbrs:
+                break
+            nxt = nbrs[0]
+            p_nxt = _node_pos(H, nxt)
+            acc += float(np.linalg.norm(p_nxt - _node_pos(H, cur)))
+            p_back = p_nxt
+            prev, cur = cur, nxt
+            if acc >= 6.0 or H.degree(cur) >= 3:
+                break
+        dv = p_end - p_back
+        nd = float(np.linalg.norm(dv))
+        return (dv / nd) if nd > 1e-9 else None
+
+    def _add_hermite_bridge(u_node: int, v_node: int, bridge_dist: float) -> None:
+        """Connect ``u_node -> v_node`` along a smooth heading-matched cubic Hermite curve."""
+        pu, pv = _node_pos(H, u_node), _node_pos(H, v_node)
+        if bridge_dist <= 5.5:
+            H.add_edge(u_node, v_node, weight=bridge_dist * 2.0, length=bridge_dist, same_color=True)
+            return
+
+        tu = _outward_corridor_tangent(u_node)
+        tv = _outward_corridor_tangent(v_node)
+        du = (pv - pu) / max(bridge_dist, 1e-9)
+        t_start = tu if tu is not None else du
+        t_end = (-tv) if tv is not None else du
+
+        n_seg = max(3, int(round(bridge_dist / 2.5)))
+        ts = np.arange(1, n_seg, dtype=np.float64) / n_seg
+        h00 = 2.0 * ts ** 3 - 3.0 * ts ** 2 + 1.0
+        h10 = ts ** 3 - 2.0 * ts ** 2 + ts
+        h01 = -2.0 * ts ** 3 + 3.0 * ts ** 2
+        h11 = ts ** 3 - ts ** 2
+
+        # Try full chord-scaled tangents first; damp if tangents would create a wild overshoot loop.
+        pts = None
+        for scale in (0.95, 0.55, 0.0):
+            if scale == 0.0:
+                pts = pu[None, :] * (1.0 - ts[:, None]) + pv[None, :] * ts[:, None]
+                break
+            cand_pts = (
+                h00[:, None] * pu
+                + h10[:, None] * (t_start * (scale * bridge_dist))
+                + h01[:, None] * pv
+                + h11[:, None] * (t_end * (scale * bridge_dist))
+            )
+            poly = np.vstack([pu, cand_pts, pv])
+            arc_len = float(np.linalg.norm(np.diff(poly, axis=0), axis=1).sum())
+            if arc_len <= 1.55 * bridge_dist:
+                pts = cand_pts
+                break
+
+        next_id = (max(H.nodes()) + 1) if H.number_of_nodes() else 0
+        prev_n = u_node
+        for pt in pts:
+            nid = next_id
+            next_id += 1
+            H.add_node(nid, pos=pt.copy())
+            seg_d = float(np.linalg.norm(pt - _node_pos(H, prev_n)))
+            H.add_edge(prev_n, nid, weight=seg_d * 2.0, length=seg_d, same_color=True)
+            prev_n = nid
+        seg_d = float(np.linalg.norm(pv - _node_pos(H, prev_n)))
+        H.add_edge(prev_n, v_node, weight=seg_d * 2.0, length=seg_d, same_color=True)
+
     total_nodes = H.number_of_nodes()
     used = set()
     for dist, u, v in cands:
@@ -512,7 +617,7 @@ def _stitch_open_endpoints(G: nx.Graph, max_bridge_gap: float) -> nx.Graph:
                 continue
             if total_nodes >= 30 and len(nx.node_connected_component(H, u)) < 0.55 * total_nodes:
                 continue
-        H.add_edge(u, v, weight=dist * 2.0, length=dist, same_color=True)
+        _add_hermite_bridge(u, v, dist)
         used.add(u)
         used.add(v)
     return H
